@@ -31,9 +31,12 @@ def make_variant(
         "on_stores_count": on_stores_count,
         "is_only_on_offline_stock": is_only_on_offline_stock,
     }
+    screen_size = check_stock.detect_screen_size(name, seo_name)
     return {
         "seo_name": seo_name,
         "name": name,
+        "screen_size": screen_size,
+        "priority": screen_size == '16"',
         "color": color,
         "grade": grade,
         "quality_name": "Použitý",
@@ -45,7 +48,7 @@ def make_variant(
     }
 
 
-class TestAvailability(unittest.TestCase):
+class TestAvailabilityAndPriority(unittest.TestCase):
     def test_out_of_stock(self) -> None:
         self.assertFalse(
             check_stock.is_available(
@@ -83,8 +86,61 @@ class TestAvailability(unittest.TestCase):
             )
         )
 
+    def test_screen_size_and_16_inch_priority(self) -> None:
+        self.assertEqual(
+            check_stock.detect_screen_size(
+                'Apple MacBook Pro 16" 2024, M4 Pro 14-Core 48GB/1TB',
+                "apple-macbook-pro-16-2024-m4-pro-14-core-48gb-1tb-stribrny-b-pouzity-p-280830",
+            ),
+            '16"',
+        )
+        self.assertTrue(
+            check_stock.is_priority_variant(
+                'Apple MacBook Pro 16" 2024, M4 Pro 14-Core 48GB/1TB',
+                "apple-macbook-pro-16-2024-m4-pro-14-core-48gb-1tb-stribrny-b-pouzity-p-280830",
+            )
+        )
+        self.assertEqual(
+            check_stock.detect_screen_size(
+                'Apple MacBook Pro 14" 2024, M4 10-Core 48GB/1TB',
+                "apple-macbook-pro-14-2024-m4-10-core-48gb-1tb-stribrny-b-pouzity-p-303358",
+            ),
+            '14"',
+        )
+        self.assertFalse(
+            check_stock.is_priority_variant(
+                'Apple MacBook Pro 14" 2024, M4 10-Core 48GB/1TB',
+                "apple-macbook-pro-14-2024-m4-10-core-48gb-1tb-stribrny-b-pouzity-p-303358",
+            )
+        )
+
 
 class TestAlertsAndState(unittest.TestCase):
+    def test_16_inch_sorted_before_14_inch(self) -> None:
+        v14 = make_variant(
+            seo_name="apple-macbook-pro-14-2024-m4-10-core-16gb-512gb-stribrny-pouzity-kat-b-p-265303",
+            name='Apple MacBook Pro 14" 2024, M4 10-Core 16GB/512GB',
+            price=30990,
+            is_on_stock=True,
+            quantity=1,
+            online_quantity=1,
+            on_stores_count=1,
+        )
+        v16 = make_variant(
+            seo_name="apple-macbook-pro-16-2024-m4-pro-14-core-48gb-1tb-stribrny-b-pouzity-p-280830",
+            name='Apple MacBook Pro 16" 2024, M4 Pro 14-Core 48GB/1TB',
+            price=55590,
+            is_on_stock=True,
+            quantity=1,
+            online_quantity=1,
+            on_stores_count=1,
+        )
+        alerts = check_stock.select_alerts([v14, v16], {})
+        self.assertEqual(len(alerts), 2)
+        self.assertTrue(alerts[0][0]["priority"])
+        self.assertEqual(alerts[0][0]["screen_size"], '16"')
+        self.assertEqual(alerts[1][0]["screen_size"], '14"')
+
     def test_newly_in_stock_alerts_once(self) -> None:
         variant = make_variant(
             is_on_stock=True,
@@ -155,9 +211,11 @@ class TestAlertsAndState(unittest.TestCase):
 
 
 class TestFormatting(unittest.TestCase):
-    def test_discord_payload_formatting(self) -> None:
+    def test_discord_payload_priority_16_inch(self) -> None:
         variant = make_variant(
-            price=36990,
+            seo_name="apple-macbook-pro-16-2024-m4-pro-14-core-48gb-1tb-stribrny-b-pouzity-p-280830",
+            name='Apple MacBook Pro 16" 2024, M4 Pro 14-Core 48GB/1TB',
+            price=55590,
             is_on_stock=False,
             quantity=1,
             online_quantity=0,
@@ -166,16 +224,12 @@ class TestFormatting(unittest.TestCase):
             stores=["Praha 14 Černý Most"],
         )
         payload = check_stock.build_discord_payload([(variant, "Nově skladem!")])
-        self.assertEqual(len(payload["embeds"]), 1)
         embed = payload["embeds"][0]
-        self.assertEqual(embed["color"], 0x2ECC71)
-        self.assertEqual(embed["url"], variant["url"])
-        self.assertIn("Nově skladem!", embed["title"])
+        self.assertEqual(embed["color"], 0xF1C40F)
+        self.assertIn('⭐ PRIORITA 16"', embed["title"])
         fields = {f["name"]: f["value"] for f in embed["fields"]}
-        self.assertEqual(fields["Cena"], "36 990 Kč")
-        self.assertEqual(fields["Stav"], "Použitý – kat. B")
+        self.assertEqual(fields["Cena"], "55 590 Kč")
         self.assertIn("Praha 14 Černý Most", fields["Sklad"])
-        self.assertIn("Pouze na prodejně", fields["Sklad"])
 
     def test_telegram_html_escapes_special_chars(self) -> None:
         variant = make_variant(

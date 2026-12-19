@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stock watcher for used Apple MacBook Pro 14" 2024 M4 10-Core 48GB/1TB on MP.cz."""
+"""Stock watcher for all Apple MacBook Pro M4 (16" priority + 14") on MP.cz."""
 
 from __future__ import annotations
 
@@ -9,27 +9,34 @@ import html
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import time
 from typing import Any
 import urllib.error
+import urllib.parse
 import urllib.request
 
 BASE_URL = "https://www.mp.cz"
 PRODUCT_PREVIEW_URL = f"{BASE_URL}/mp-product-detail/get-product-preview/{{seo_name}}"
 STORES_URL = f"{BASE_URL}/api/new/mp-menu/stores/{{seo_name}}/false/true"
+CATALOGUE_COMPONENT_ID = "181671"
+CATALOGUE_CATEGORY = "notebooky-a-pc-apple-macbook-pro-macbook-pro-m4"
+CATALOGUE_URL = (
+    f"{BASE_URL}/mp-catalogue/product-preview-by-component-id/{CATALOGUE_COMPONENT_ID}"
+)
 
-SEED_SEOS = [
-    "apple-macbook-pro-14-2024-m4-10-core-48gb-1tb-stribrny-b-pouzity-p-303358",
-    "apple-macbook-pro-14-2024-m4-10-core-48gb-1tb-vesmirne-cerny-b-pouzity-p-303360",
-]
+DEFAULT_PRODUCT_URL = (
+    f"{BASE_URL}/notebooky-a-pc/apple/macbook-pro/macbook-pro-m4?availability=skladem"
+)
 
 BROWSER_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
-DISCORD_USER_AGENT = "mp-macbook-m4-watcher/1.0"
+DISCORD_USER_AGENT = "mp-macbook-m4-watcher/1.1"
 RETRY_DELAYS = (2, 5)
+TELEGRAM_MAX_LEN = 3800
 
 
 def fetch_json(url: str, retries: int = 3) -> dict[str, Any]:
@@ -109,6 +116,21 @@ def is_available(stocks: dict[str, Any] | None) -> bool:
     )
 
 
+def detect_screen_size(name: str, seo_name: str) -> str:
+    """Detect MacBook screen size ('16\"', '14\"', or '')."""
+    haystack = f"{name} {seo_name}".lower()
+    if '16"' in haystack or "16,2" in haystack or re.search(r"(?:^|[- ])16(?:[- ]|$)", haystack):
+        return '16"'
+    if '14"' in haystack or "14,2" in haystack or re.search(r"(?:^|[- ])14(?:[- ]|$)", haystack):
+        return '14"'
+    return ""
+
+
+def is_priority_variant(name: str, seo_name: str) -> bool:
+    """16-inch MacBook Pro M4 models are highest priority."""
+    return detect_screen_size(name, seo_name) == '16"'
+
+
 def fetch_stores(seo_name: str) -> list[str]:
     """Return names of physical MP.cz stores where the product is currently in stock."""
     try:
@@ -141,10 +163,13 @@ def _build_variant(
     grade = str(quality_data.get("short_name") or "").strip()
     quality_name = str(quality_data.get("name") or "Použitý").strip()
     stores = fetch_stores(seo_name) if (available and fetch_store_list) else []
+    screen_size = detect_screen_size(name, seo_name)
 
     return {
         "seo_name": seo_name,
         "name": name,
+        "screen_size": screen_size,
+        "priority": screen_size == '16"',
         "color": color,
         "grade": grade,
         "quality_name": quality_name,
@@ -156,8 +181,133 @@ def _build_variant(
     }
 
 
+def _extract_variants_from_preview(
+    seo: str,
+    data: dict[str, Any],
+    variants_by_seo: dict[str, dict[str, Any]],
+) -> None:
+    """Populate variants_by_seo from a get-product-preview response."""
+    master = data.get("master_product") or {}
+    base_name = str(
+        master.get("name")
+        or data.get("long_name")
+        or data.get("short_name")
+        or seo
+    ).strip()
+    color_info = data.get("color") or {}
+    color_label = str(color_info.get("label") or "").strip() or "neznámá"
+
+    used_entries = data.get("used_products_of_same_color") or []
+    seen_seed_in_used = False
+
+    for entry in used_entries:
+        entry_seo = (entry or {}).get("seo_name")
+        if not entry_seo:
+            continue
+        if entry_seo == seo:
+            seen_seed_in_used = True
+        if entry_seo in variants_by_seo:
+            continue
+        variants_by_seo[entry_seo] = _build_variant(
+            seo_name=entry_seo,
+            name=base_name,
+            color=color_label,
+            quality=entry.get("quality"),
+            raw_price=entry.get("price"),
+            raw_stocks=entry.get("stocks"),
+        )
+
+    if (not used_entries or not seen_seed_in_used) and seo not in variants_by_seo:
+        variants_by_seo[seo] = _build_variant(
+            seo_name=seo,
+            name=base_name,
+            color=color_label,
+            quality=data.get("quality"),
+            raw_price=data.get("price"),
+            raw_stocks=data.get("stocks"),
+        )
+
+
+def _sort_variants(variants: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sort 16\" priority models first, then by availability, price, and name."""
+    return sorted(
+        variants,
+        key=lambda v: (
+            not v["priority"],
+            not v["available"],
+            v["price"],
+            v["name"],
+            v["color"],
+            v["grade"],
+            v["seo_name"],
+        ),
+    )
+
+
+def fetch_catalogue_in_stock_variants(category: str = CATALOGUE_CATEGORY) -> list[dict[str, Any]]:
+    """Fetch ALL currently in-stock MacBook Pro M4 items (16\" & 14\", online & store-only).
+
+    Expands every returned catalogue product via get-product-preview so all in-stock
+    grades (A/B/C) of that color are captured even when multiple grades are in stock.
+    """
+    seed_seos: list[str] = []
+    catalogue_fallback: dict[str, dict[str, Any]] = {}
+    page = 1
+
+    while True:
+        query = urllib.parse.urlencode(
+            {"category": category, "availability": "skladem", "page": page}
+        )
+        data = fetch_json(f"{CATALOGUE_URL}?{query}")
+        results = data.get("results") or {}
+        products = results.get("products") or []
+        for product in products:
+            seo = (product or {}).get("seo_name")
+            if not seo:
+                continue
+            if seo not in catalogue_fallback:
+                seed_seos.append(seo)
+                catalogue_fallback[seo] = product
+
+        pages_count = int(results.get("pagesCount") or 1)
+        if page >= pages_count or not products:
+            break
+        page += 1
+
+    variants_by_seo: dict[str, dict[str, Any]] = {}
+    for seo in seed_seos:
+        try:
+            preview = fetch_json(PRODUCT_PREVIEW_URL.format(seo_name=seo))
+            _extract_variants_from_preview(seo, preview, variants_by_seo)
+        except Exception as exc:
+            print(
+                f"[WARN] Nepodařilo se rozbalit detail pro {seo}, používám data z katalogu: {exc}",
+                file=sys.stderr,
+            )
+            product = catalogue_fallback[seo]
+            master = product.get("master_product") or {}
+            base_name = str(
+                master.get("name")
+                or product.get("short_name")
+                or product.get("long_name")
+                or seo
+            ).strip()
+            color_label = str((product.get("color") or {}).get("label") or "").strip() or "neznámá"
+            variants_by_seo[seo] = _build_variant(
+                seo_name=seo,
+                name=base_name,
+                color=color_label,
+                quality=product.get("quality"),
+                raw_price=product.get("price"),
+                raw_stocks=product.get("stocks"),
+            )
+
+    in_stock = [v for v in variants_by_seo.values() if v["available"]]
+    return _sort_variants(in_stock)
+
+
 def fetch_variants(seed_seos: list[str]) -> list[dict[str, Any]]:
-    """Fetch all color and grade variants discovered from seed MP.cz product SEO names."""
+    """Fetch all color and grade variants discovered from specific seed SEO names."""
     pending = list(dict.fromkeys(seed_seos))
     fetched_seos: set[str] = set()
     variants_by_seo: dict[str, dict[str, Any]] = {}
@@ -169,58 +319,14 @@ def fetch_variants(seed_seos: list[str]) -> list[dict[str, Any]]:
         fetched_seos.add(seo)
 
         data = fetch_json(PRODUCT_PREVIEW_URL.format(seo_name=seo))
-
-        # Automatically follow any additional colors reported by MP.cz.
         for color_entry in data.get("available_colors") or []:
             alt_seo = (color_entry or {}).get("product_seo_name")
             if alt_seo and alt_seo not in fetched_seos and alt_seo not in pending:
                 pending.append(alt_seo)
 
-        master = data.get("master_product") or {}
-        base_name = str(
-            master.get("name")
-            or data.get("long_name")
-            or data.get("short_name")
-            or seo
-        ).strip()
-        color_info = data.get("color") or {}
-        color_label = str(color_info.get("label") or "").strip() or "neznámá"
+        _extract_variants_from_preview(seo, data, variants_by_seo)
 
-        used_entries = data.get("used_products_of_same_color") or []
-        seen_seed_in_used = False
-
-        for entry in used_entries:
-            entry_seo = (entry or {}).get("seo_name")
-            if not entry_seo:
-                continue
-            if entry_seo == seo:
-                seen_seed_in_used = True
-            if entry_seo in variants_by_seo:
-                continue
-            variants_by_seo[entry_seo] = _build_variant(
-                seo_name=entry_seo,
-                name=base_name,
-                color=color_label,
-                quality=entry.get("quality"),
-                raw_price=entry.get("price"),
-                raw_stocks=entry.get("stocks"),
-            )
-
-        # Fallback when used_products_of_same_color is empty or omits the fetched product.
-        if (not used_entries or not seen_seed_in_used) and seo not in variants_by_seo:
-            variants_by_seo[seo] = _build_variant(
-                seo_name=seo,
-                name=base_name,
-                color=color_label,
-                quality=data.get("quality"),
-                raw_price=data.get("price"),
-                raw_stocks=data.get("stocks"),
-            )
-
-    return sorted(
-        variants_by_seo.values(),
-        key=lambda v: (v["color"], v["grade"], v["seo_name"]),
-    )
+    return _sort_variants(list(variants_by_seo.values()))
 
 
 def load_state(path: Path) -> dict[str, dict[str, Any]]:
@@ -240,7 +346,10 @@ def load_state(path: Path) -> dict[str, dict[str, Any]]:
 def save_state(path: Path, state: dict[str, dict[str, Any]]) -> None:
     """Persist current stock state as UTF-8 JSON."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    path.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
 
 
 def build_current_state(variants: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -265,7 +374,7 @@ def select_alerts(
 ) -> list[tuple[dict[str, Any], str]]:
     """Select variants that should trigger notifications compared to previous state."""
     alerts: list[tuple[dict[str, Any], str]] = []
-    for variant in variants:
+    for variant in _sort_variants(variants):
         if not variant["available"]:
             continue
         seo = variant["seo_name"]
@@ -298,6 +407,16 @@ def format_condition(variant: dict[str, Any]) -> str:
     return quality_name
 
 
+def format_size_badge(variant: dict[str, Any]) -> str:
+    """Format human-friendly screen size / priority badge."""
+    if variant.get("priority"):
+        return '⭐ PRIORITA 16"'
+    size = variant.get("screen_size")
+    if size:
+        return f"💻 {size}"
+    return "💻 MacBook Pro M4"
+
+
 def format_stock_summary(variant: dict[str, Any]) -> str:
     """Format online, store, and total availability summary in Czech."""
     stocks = variant["stocks"]
@@ -326,12 +445,13 @@ def build_discord_payload(alerts: list[tuple[dict[str, Any], str]]) -> dict[str,
 
     for variant, reason in alerts[:10]:
         grade_part = f", kat. {variant['grade']}" if variant.get("grade") else ""
-        title = f"{reason}: {variant['name']} ({variant['color']}{grade_part})"
+        badge = format_size_badge(variant)
+        title = f"{badge} • {reason}: {variant['name']} ({variant['color']}{grade_part})"
         embeds.append(
             {
                 "title": title[:256],
                 "url": variant["url"],
-                "color": 0x2ECC71,
+                "color": 0xF1C40F if variant.get("priority") else 0x2ECC71,
                 "fields": [
                     {"name": "Cena", "value": format_price(variant["price"]), "inline": True},
                     {"name": "Stav", "value": format_condition(variant), "inline": True},
@@ -349,10 +469,11 @@ def build_discord_payload(alerts: list[tuple[dict[str, Any], str]]) -> dict[str,
     }
 
 
-def build_telegram_message(alerts: list[tuple[dict[str, Any], str]]) -> str:
-    """Build HTML-escaped Telegram message for stock alerts."""
+def build_telegram_messages(alerts: list[tuple[dict[str, Any], str]]) -> list[str]:
+    """Build HTML-escaped Telegram message(s), chunked safely below Telegram's limit."""
     blocks: list[str] = []
     for variant, reason in alerts:
+        esc_badge = html.escape(format_size_badge(variant), quote=True)
         esc_reason = html.escape(reason, quote=True)
         esc_name = html.escape(variant["name"], quote=True)
         esc_color = html.escape(str(variant["color"]), quote=True)
@@ -364,7 +485,7 @@ def build_telegram_message(alerts: list[tuple[dict[str, Any], str]]) -> str:
         blocks.append(
             "\n".join(
                 [
-                    f"<b>🟢 {esc_reason}</b>",
+                    f"<b>{esc_badge} — {esc_reason}</b>",
                     f"<b>{esc_name}</b>",
                     f"Cena: <b>{esc_price}</b> | Barva: {esc_color}",
                     f"Stav: {esc_condition}",
@@ -374,7 +495,23 @@ def build_telegram_message(alerts: list[tuple[dict[str, Any], str]]) -> str:
             )
         )
 
-    return "\n\n".join(blocks)
+    messages: list[str] = []
+    current = ""
+    for block in blocks:
+        candidate = f"{current}\n\n{block}" if current else block
+        if len(candidate) > TELEGRAM_MAX_LEN and current:
+            messages.append(current)
+            current = block
+        else:
+            current = candidate
+    if current:
+        messages.append(current)
+    return messages
+
+
+def build_telegram_message(alerts: list[tuple[dict[str, Any], str]]) -> str:
+    """Return combined Telegram HTML string (helper for tests and single-message callers)."""
+    return "\n\n".join(build_telegram_messages(alerts))
 
 
 def build_test_discord_payload() -> dict[str, Any]:
@@ -386,10 +523,10 @@ def build_test_discord_payload() -> dict[str, Any]:
                 "title": "Test notifikace – MP.cz MacBook Pro M4 Watcher",
                 "description": (
                     "Notifikace na Discord jsou správně nastavené. "
-                    "Jakmile se objeví skladem jakákoliv varianta Apple MacBook Pro 14\" 2024 "
-                    "M4 10-Core 48GB/1TB (stříbrná/černá, kat. A/B/C), přijde ti upozornění sem."
+                    'Sleduji všechny 16" (⭐ PRIORITA) i 14" MacBook Pro M4 na MP.cz '
+                    "(všechny konfigurace, barvy, stavy A/B/C, online i prodejny)."
                 ),
-                "url": f"{BASE_URL}/{SEED_SEOS[0]}",
+                "url": DEFAULT_PRODUCT_URL,
                 "color": 0x3498DB,
                 "timestamp": now_iso,
                 "footer": {"text": "MP.cz MacBook Pro M4 Watcher (test)"},
@@ -400,17 +537,17 @@ def build_test_discord_payload() -> dict[str, Any]:
 
 def build_test_telegram_message() -> str:
     """Build a Telegram HTML test notification message."""
-    url = html.escape(f"{BASE_URL}/{SEED_SEOS[0]}", quote=True)
+    url = html.escape(DEFAULT_PRODUCT_URL, quote=True)
     return "\n".join(
         [
             "<b>Test notifikace – MP.cz MacBook Pro M4 Watcher</b>",
             "Notifikace na Telegram jsou správně nastavené.",
             html.escape(
-                'Sleduji všech 6 variant Apple MacBook Pro 14" 2024 M4 10-Core 48GB/1TB '
-                "(stříbrná/černá, kat. A/B/C, online i prodejny).",
+                'Sleduji všechny 16" (⭐ PRIORITA) i 14" MacBook Pro M4 na MP.cz '
+                "(všechny konfigurace, barvy, stavy A/B/C, online i prodejny).",
                 quote=True,
             ),
-            f'<a href="{url}">Sledovaný produkt na MP.cz</a>',
+            f'<a href="{url}">Aktuálně skladem na MP.cz</a>',
         ]
     )
 
@@ -434,21 +571,21 @@ def post_json(url: str, payload: dict[str, Any], user_agent: str) -> None:
 
 def send_discord(webhook_url: str, payload: dict[str, Any]) -> None:
     """Send webhook message to Discord using a non-urllib User-Agent."""
-    # Strip null content so Discord accepts the payload cleanly.
     cleaned = {k: v for k, v in payload.items() if v is not None}
     post_json(webhook_url, cleaned, user_agent=DISCORD_USER_AGENT)
 
 
-def send_telegram(bot_token: str, chat_id: str, message_html: str) -> None:
-    """Send HTML notification message via Telegram Bot API."""
+def send_telegram(bot_token: str, chat_id: str, messages_html: list[str]) -> None:
+    """Send one or more HTML notification messages via Telegram Bot API."""
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-    payload = {
-        "chat_id": chat_id,
-        "text": message_html,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": False,
-    }
-    post_json(url, payload, user_agent=DISCORD_USER_AGENT)
+    for message_html in messages_html:
+        payload = {
+            "chat_id": chat_id,
+            "text": message_html,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": False,
+        }
+        post_json(url, payload, user_agent=DISCORD_USER_AGENT)
 
 
 def get_webhook_config() -> tuple[str, str, str]:
@@ -475,31 +612,32 @@ def write_github_output(state_changed: bool, in_stock_count: int) -> None:
 
 
 def print_status_summary(variants: list[dict[str, Any]]) -> None:
-    """Print concise Czech status summary of all checked variants."""
-    print(f"Zkontrolováno variant: {len(variants)}")
+    """Print concise Czech status summary of all found/checked variants."""
+    print(f"Nalezeno/zkontrolováno variant: {len(variants)}")
     for variant in variants:
         stocks = variant["stocks"]
         status = "SKLADEM" if variant["available"] else "vyprodáno"
         grade = variant["grade"] or "?"
+        badge = format_size_badge(variant)
         store_info = f", prodejny: {', '.join(variant['stores'])}" if variant["stores"] else ""
         print(
-            f" - [{status}] {variant['color']} | kat. {grade} | {format_price(variant['price'])} "
-            f"| online={stocks['online_quantity']}, celkem={stocks['quantity']}, "
-            f"prodejen={stocks['on_stores_count']}{store_info} | {variant['seo_name']}"
+            f" - [{status}] {badge} | {variant['name']} | {variant['color']} | kat. {grade} "
+            f"| {format_price(variant['price'])} | online={stocks['online_quantity']}, "
+            f"celkem={stocks['quantity']}, prodejen={stocks['on_stores_count']}{store_info} "
+            f"| {variant['seo_name']}"
         )
 
 
 def dispatch_notifications(
     *,
     discord_payload: dict[str, Any],
-    telegram_html: str,
+    telegram_messages: list[str],
     dry_run: bool,
     is_test: bool,
 ) -> tuple[bool, bool]:
     """Send configured notifications.
 
-    Returns (any_channel_configured, any_send_succeeded_or_dry_run_ok) and
-    raises/logs failures cleanly.
+    Returns (any_channel_configured, any_send_succeeded_or_dry_run_ok).
     """
     discord_url, tg_token, tg_chat_id = get_webhook_config()
     has_discord = bool(discord_url)
@@ -508,9 +646,18 @@ def dispatch_notifications(
 
     if dry_run:
         print("\n=== DRY-RUN: Discord payload ===")
-        print(json.dumps({k: v for k, v in discord_payload.items() if v is not None}, ensure_ascii=False, indent=2))
+        print(
+            json.dumps(
+                {k: v for k, v in discord_payload.items() if v is not None},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
         print("\n=== DRY-RUN: Telegram HTML ===")
-        print(telegram_html)
+        for idx, msg in enumerate(telegram_messages, start=1):
+            if len(telegram_messages) > 1:
+                print(f"--- Zpráva {idx}/{len(telegram_messages)} ---")
+            print(msg)
         return any_configured, True
 
     if not any_configured:
@@ -538,7 +685,7 @@ def dispatch_notifications(
 
     if has_telegram:
         try:
-            send_telegram(tg_token, tg_chat_id, telegram_html)
+            send_telegram(tg_token, tg_chat_id, telegram_messages)
             print("[OK] Telegram notifikace odeslána.")
             succeeded += 1
         except Exception as exc:
@@ -552,7 +699,7 @@ def dispatch_notifications(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Kontrola dostupnosti MacBook Pro 14\" M4 48GB/1TB na MP.cz"
+        description='Kontrola dostupnosti všech MacBook Pro M4 (16" priorita + 14") na MP.cz'
     )
     parser.add_argument(
         "--state-file",
@@ -573,7 +720,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--simulate-seo",
         default=None,
-        help="Nahradí sledované produkty jedním zadaným seo_name (pro testování parsování).",
+        help="Zkontroluje jen konkrétní produkt podle seo_name (pro testování parsování).",
     )
     return parser.parse_args(argv)
 
@@ -583,18 +730,20 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.test:
         discord_payload = build_test_discord_payload()
-        telegram_html = build_test_telegram_message()
+        telegram_messages = [build_test_telegram_message()]
         _, ok = dispatch_notifications(
             discord_payload=discord_payload,
-            telegram_html=telegram_html,
+            telegram_messages=telegram_messages,
             dry_run=args.dry_run,
             is_test=True,
         )
         return 0 if ok else 1
 
-    seed_seos = [args.simulate_seo] if args.simulate_seo else SEED_SEOS
     try:
-        variants = fetch_variants(seed_seos)
+        if args.simulate_seo:
+            variants = fetch_variants([args.simulate_seo])
+        else:
+            variants = fetch_catalogue_in_stock_variants()
     except Exception as exc:
         print(f"[ERROR] Nepodařilo se načíst data z MP.cz: {exc}", file=sys.stderr)
         write_github_output(state_changed=False, in_stock_count=0)
@@ -611,26 +760,27 @@ def main(argv: list[str] | None = None) -> int:
     if alerts:
         print(f"\nDetekováno {len(alerts)} upozornění:")
         for variant, reason in alerts:
-            print(f" * {reason}: {variant['name']} ({variant['color']}, kat. {variant['grade']}) – {format_price(variant['price'])}")
+            print(
+                f" * {format_size_badge(variant)} | {reason}: {variant['name']} "
+                f"({variant['color']}, kat. {variant['grade']}) – {format_price(variant['price'])}"
+            )
 
         discord_payload = build_discord_payload(alerts)
-        telegram_html = build_telegram_message(alerts)
+        telegram_messages = build_telegram_messages(alerts)
         any_configured, sent_ok = dispatch_notifications(
             discord_payload=discord_payload,
-            telegram_html=telegram_html,
+            telegram_messages=telegram_messages,
             dry_run=args.dry_run,
             is_test=False,
         )
 
         if not args.dry_run:
             if any_configured and not sent_ok:
-                # Do not advance state so the next run retries delivery.
                 write_github_output(state_changed=False, in_stock_count=in_stock_count)
                 return 1
             if any_configured and sent_ok and state_changed:
                 save_state(args.state_file, current_state)
             elif not any_configured:
-                # Keep previous state until a notification channel is configured.
                 state_changed = False
     else:
         print("\nŽádné nové upozornění.")
