@@ -1,0 +1,54 @@
+name: Check MP.cz MacBook Pro M4 Stock
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      test_notification:
+        type: boolean
+        default: false
+        description: "Poslat testovací zprávu na Discord/Telegram"
+
+concurrency:
+  group: mp-stock-check
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore previous stock state
+        id: restore-state
+        if: ${{ !inputs.test_notification }}
+        uses: actions/cache/restore@v4
+        with:
+          path: .mp_state.json
+          key: mp-state-${{ github.run_id }}
+          restore-keys: mp-state-
+
+      - name: Run MP.cz stock check
+        id: check
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ "${{ inputs.test_notification }}" = "true" ]; then
+            python3 check_stock.py --test
+          else
+            python3 check_stock.py --state-file .mp_state.json
+          fi
+
+      - name: Save updated stock state
+        if: ${{ !inputs.test_notification && steps.check.outputs.state_changed == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .mp_state.json
+          key: mp-state-${{ github.run_id }}
