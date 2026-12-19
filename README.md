@@ -4,7 +4,7 @@ Automatický hlídač dostupnosti **všech MacBook Pro M4 (16" i 14")** na **Mob
 
 ## Co hlídá
 
-Skript každých ~10 minut prohledává celou kategorii **MacBook Pro M4** na MP.cz (všechny konfigurace M4 / M4 Pro / M4 Max, všechny kapacity RAM/SSD, všechny barvy i stavy A/B/C, včetně nově přidaných kusů):
+Skript každých ~15 minut prohledává celou kategorii **MacBook Pro M4** na MP.cz (všechny konfigurace M4 / M4 Pro / M4 Max, všechny kapacity RAM/SSD, všechny barvy i stavy A/B/C, včetně nově přidaných kusů):
 
 - **⭐ PRIORITA 16"** — všechny 16" MacBook Pro M4 Pro / M4 Max (v notifikacích se řadí na první místo a jsou zvýrazněny štítkem `⭐ PRIORITA 16"`).
 - **💻 14"** — všechny 14" MacBook Pro M4 / M4 Pro / M4 Max.
@@ -34,8 +34,35 @@ python3 check_stock.py --dry-run
 python3 -m unittest -v test_check_stock.py
 ```
 
+## Přesné spouštění každých 15 minut (`cron-job.org`)
+
+GitHub Actions u veřejných repozitářů občas plánovač (`schedule`) zpožďuje nebo přeskakuje (místo 15 minut může běžet až za několik hodin). Pokud chceš **spolehlivou kontrolu každých 15 minut**, můžeš zdarma použít [cron-job.org](https://cron-job.org/), který přes GitHub API okamžitě spustí `workflow_dispatch`:
+
+1. **Vytvoř omezený GitHub token (Fine-grained PAT):**
+   - Otevři **GitHub → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**.
+   - **Token name:** `mp-watcher-cron`
+   - **Repository access:** vyber *Only select repositories* → `ItxFilas/mp-macbook-m4-watcher`.
+   - **Permissions → Repository permissions → Actions:** nastav na **`Read and write`** (nic jiného nepotřebuje).
+   - Klikni **Generate token** a zkopíruj ho.
+2. **Nastav úlohu na [cron-job.org](https://cron-job.org/):**
+   - **Title:** `MP.cz MacBook Pro M4 Watcher`
+   - **URL:** `https://api.github.com/repos/ItxFilas/mp-macbook-m4-watcher/actions/workflows/check-stock.yml/dispatches`
+   - **Execution schedule:** každých **15 minut** (`Every 15 minutes`).
+   - **Advanced → Request method:** **`POST`**
+   - **Headers:**
+     - `Accept`: `application/vnd.github+json`
+     - `Authorization`: `Bearer <TVUJ_GITHUB_TOKEN>`
+     - `X-GitHub-Api-Version`: `2022-11-28`
+     - `User-Agent`: `cron-job-org`
+   - **Request body:**
+     ```json
+     {"ref":"main"}
+     ```
+   - Klikni **Create** (očekávaná odpověď při testu je `HTTP 204 No Content`).
+
+Vestavěný GitHub `schedule` (`*/15 * * * *`) zůstává v repozitáři jako záloha.
+
 ## Poznámky
 
-- **Veřejný repozitář:** Při intervalu každých 10 minut má veřejný repozitář GitHub Actions zdarma bez limitu (soukromý má limit 2 000 min/měsíc). Webhooky a tokeny jsou uložené šifrovaně v GitHub Actions Secrets.
-- **Zpoždění plánovače (cron):** GitHub Actions může mít ve špičce odchylku pár minut (typicky 10–25 min).
-- **Pauza po 60 dnech:** Po 60 dnech bez commitu GitHub plánovač pozastaví a pošle e-mail (pak stačí v záložce **Actions** kliknout na **Enable workflow**).
+- **Veřejný repozitář:** Při intervalu každých 15 minut má veřejný repozitář GitHub Actions zdarma bez limitu (soukromý má limit 2 000 min/měsíc). Webhooky a tokeny jsou uložené šifrovaně v GitHub Actions Secrets.
+- **Pauza po 60 dnech:** Po 60 dnech bez commitu GitHub vestavěný plánovač pozastaví a pošle e-mail (externí `cron-job.org` volání přes `workflow_dispatch` ale běží dál, nebo stačí v záložce **Actions** kliknout na **Enable workflow**).
