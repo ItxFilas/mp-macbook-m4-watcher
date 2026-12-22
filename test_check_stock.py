@@ -113,6 +113,12 @@ class TestAvailabilityAndPriority(unittest.TestCase):
                 "apple-macbook-pro-14-2024-m4-10-core-48gb-1tb-stribrny-b-pouzity-p-303358",
             )
         )
+        air_name = 'Apple MacBook Air 13" 2025, M4 10-Core 32GB/1TB'
+        air_seo = "apple-macbook-air-13-2025-m4-10-core-32gb-1tb-temne-inkoustovy-b-pouzity-p-293128"
+        self.assertEqual(check_stock.detect_screen_size(air_name, air_seo), '13"')
+        self.assertFalse(check_stock.is_priority_variant(air_name, air_seo))
+        air_variant = make_variant(seo_name=air_seo, name=air_name, price=28790)
+        self.assertEqual(check_stock.format_size_badge(air_variant), '💻 Air 13"')
 
 
 class TestAlertsAndState(unittest.TestCase):

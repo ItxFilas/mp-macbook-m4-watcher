@@ -8,6 +8,7 @@ Skript každých ~15 minut prohledává celou kategorii **MacBook Pro M4** na MP
 
 - **⭐ PRIORITA 16"** — všechny 16" MacBook Pro M4 Pro / M4 Max (v notifikacích se řadí na první místo a jsou zvýrazněny štítkem `⭐ PRIORITA 16"`).
 - **💻 14"** — všechny 14" MacBook Pro M4 / M4 Pro / M4 Max.
+- **💻 Air 13"** — **Apple MacBook Air 13" 2025, M4 10-Core 32GB/1TB** (všechny 4 barvy × stavy A/B/C = 12 variant: stříbrná, hvězdně bílá, temně inkoustová, nebesky modrá).
 
 Detekuje jak **online sklad (e-shop)**, tak kusy dostupné **pouze na prodejně** (včetně výpisu konkrétních poboček). Díky ukládání stavu do GitHub Actions cache neposílá duplicitní zprávy — upozorní jen když:
 

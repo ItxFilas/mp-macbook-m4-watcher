@@ -30,6 +30,12 @@ DEFAULT_PRODUCT_URL = (
     f"{BASE_URL}/notebooky-a-pc/apple/macbook-pro/macbook-pro-m4?availability=skladem"
 )
 
+# Extra specific products monitored across all their colors & grades (A/B/C)
+# in addition to the full MacBook Pro M4 catalogue.
+EXTRA_WATCHED_SEOS = [
+    "apple-macbook-air-13-2025-m4-10-core-32gb-1tb-temne-inkoustovy-b-pouzity-p-293128",
+]
+
 BROWSER_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -117,12 +123,14 @@ def is_available(stocks: dict[str, Any] | None) -> bool:
 
 
 def detect_screen_size(name: str, seo_name: str) -> str:
-    """Detect MacBook screen size ('16\"', '14\"', or '')."""
+    """Detect MacBook screen size ('16\"', '14\"', '13\"', or '')."""
     haystack = f"{name} {seo_name}".lower()
     if '16"' in haystack or "16,2" in haystack or re.search(r"(?:^|[- ])16(?:[- ]|$)", haystack):
         return '16"'
     if '14"' in haystack or "14,2" in haystack or re.search(r"(?:^|[- ])14(?:[- ]|$)", haystack):
         return '14"'
+    if '13"' in haystack or "13,6" in haystack or re.search(r"(?:^|[- ])13(?:[- ]|$)", haystack):
+        return '13"'
     return ""
 
 
@@ -411,10 +419,12 @@ def format_size_badge(variant: dict[str, Any]) -> str:
     """Format human-friendly screen size / priority badge."""
     if variant.get("priority"):
         return '⭐ PRIORITA 16"'
+    name_lower = f"{variant.get('name', '')} {variant.get('seo_name', '')}".lower()
+    is_air = "macbook air" in name_lower or "macbook-air" in name_lower
     size = variant.get("screen_size")
     if size:
-        return f"💻 {size}"
-    return "💻 MacBook Pro M4"
+        return f"💻 Air {size}" if is_air else f"💻 {size}"
+    return "💻 MacBook Air M4" if is_air else "💻 MacBook Pro M4"
 
 
 def format_stock_summary(variant: dict[str, Any]) -> str:
@@ -744,6 +754,20 @@ def main(argv: list[str] | None = None) -> int:
             variants = fetch_variants([args.simulate_seo])
         else:
             variants = fetch_catalogue_in_stock_variants()
+            if EXTRA_WATCHED_SEOS:
+                existing_seos = {v["seo_name"] for v in variants}
+                try:
+                    extra_variants = fetch_variants(EXTRA_WATCHED_SEOS)
+                    for variant in extra_variants:
+                        if variant["available"] and variant["seo_name"] not in existing_seos:
+                            variants.append(variant)
+                            existing_seos.add(variant["seo_name"])
+                    variants = _sort_variants(variants)
+                except Exception as exc:
+                    print(
+                        f"[WARN] Nepodařilo se zkontrolovat extra sledované produkty: {exc}",
+                        file=sys.stderr,
+                    )
     except Exception as exc:
         print(f"[ERROR] Nepodařilo se načíst data z MP.cz: {exc}", file=sys.stderr)
         write_github_output(state_changed=False, in_stock_count=0)
