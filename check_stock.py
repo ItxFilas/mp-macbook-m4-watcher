@@ -36,6 +36,9 @@ EXTRA_WATCHED_SEOS = [
     "apple-macbook-air-13-2025-m4-10-core-32gb-1tb-temne-inkoustovy-b-pouzity-p-293128",
 ]
 
+# Only send notifications for models with at least this much RAM (set 0 to disable).
+MIN_RAM_GB = 32
+
 BROWSER_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -137,6 +140,33 @@ def detect_screen_size(name: str, seo_name: str) -> str:
 def is_priority_variant(name: str, seo_name: str) -> bool:
     """16-inch MacBook Pro M4 models are highest priority."""
     return detect_screen_size(name, seo_name) == '16"'
+
+
+_KNOWN_RAM_SIZES = {8, 16, 18, 24, 32, 36, 48, 64, 96, 128}
+
+
+def detect_ram_gb(name: str, seo_name: str) -> int | None:
+    """Extract RAM size in GB from product name or SEO slug (avoiding SSD sizes)."""
+    haystack = f"{name} {seo_name}".lower()
+    # Prefer explicit RAM/SSD pairs like "48gb/1tb", "32gb-1tb", or "16gb/512gb".
+    pair = re.search(r"(\d+)\s*gb\s*(?:/|-)\s*\d+\s*(?:gb|tb)", haystack)
+    if pair:
+        return int(pair.group(1))
+    for match in re.finditer(r"(\d+)\s*gb\b", haystack):
+        val = int(match.group(1))
+        if val in _KNOWN_RAM_SIZES:
+            return val
+    return None
+
+
+def meets_ram_filter(variant: dict[str, Any], min_ram_gb: int = MIN_RAM_GB) -> bool:
+    """Return True if variant meets the minimum RAM filter (fail-open if RAM is unknown)."""
+    if min_ram_gb <= 0:
+        return True
+    ram_gb = detect_ram_gb(variant.get("name", ""), variant.get("seo_name", ""))
+    if ram_gb is None:
+        return True
+    return ram_gb >= min_ram_gb
 
 
 def fetch_stores(seo_name: str) -> list[str]:
@@ -379,11 +409,15 @@ def build_current_state(variants: list[dict[str, Any]]) -> dict[str, dict[str, A
 def select_alerts(
     variants: list[dict[str, Any]],
     prev_state: dict[str, dict[str, Any]],
+    *,
+    min_ram_gb: int = MIN_RAM_GB,
 ) -> list[tuple[dict[str, Any], str]]:
     """Select variants that should trigger notifications compared to previous state."""
     alerts: list[tuple[dict[str, Any], str]] = []
     for variant in _sort_variants(variants):
         if not variant["available"]:
+            continue
+        if not meets_ram_filter(variant, min_ram_gb):
             continue
         seo = variant["seo_name"]
         stocks = variant["stocks"]
@@ -732,6 +766,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Zkontroluje jen konkrétní produkt podle seo_name (pro testování parsování).",
     )
+    parser.add_argument(
+        "--min-ram-gb",
+        type=int,
+        default=MIN_RAM_GB,
+        help=f"Minimální RAM v GB pro odesílání notifikací (výchozí {MIN_RAM_GB}, 0 = bez filtru).",
+    )
     return parser.parse_args(argv)
 
 
@@ -774,10 +814,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     print_status_summary(variants)
+    if args.min_ram_gb > 0:
+        print(f"(Notifikační filtr: pouze >= {args.min_ram_gb} GB RAM)")
 
     prev_state = load_state(args.state_file)
     current_state = build_current_state(variants)
-    alerts = select_alerts(variants, prev_state)
+    alerts = select_alerts(variants, prev_state, min_ram_gb=args.min_ram_gb)
     in_stock_count = len(current_state)
     state_changed = current_state != prev_state
 

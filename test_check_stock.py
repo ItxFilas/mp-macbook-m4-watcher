@@ -120,13 +120,91 @@ class TestAvailabilityAndPriority(unittest.TestCase):
         air_variant = make_variant(seo_name=air_seo, name=air_name, price=28790)
         self.assertEqual(check_stock.format_size_badge(air_variant), '💻 Air 13"')
 
+    def test_ram_detection_and_min_ram_filter(self) -> None:
+        self.assertEqual(
+            check_stock.detect_ram_gb(
+                'Apple MacBook Pro 14" 2024, M4 10-Core 16GB/512GB',
+                "apple-macbook-pro-14-2024-m4-10-core-16gb-512gb-stribrny-pouzity-kat-b-p-265303",
+            ),
+            16,
+        )
+        self.assertEqual(
+            check_stock.detect_ram_gb(
+                'Apple MacBook Pro 14" 2024, M4 Pro 14-Core 24GB/1TB',
+                "apple-macbook-pro-14-2024-m4-pro-14-core-24gb-1tb-vesmirne-cerny-a-pouzity-p-285882",
+            ),
+            24,
+        )
+        self.assertEqual(
+            check_stock.detect_ram_gb(
+                'Apple MacBook Air 13" 2025, M4 10-Core 32GB/1TB',
+                "apple-macbook-air-13-2025-m4-10-core-32gb-1tb-temne-inkoustovy-b-pouzity-p-293128",
+            ),
+            32,
+        )
+        self.assertEqual(
+            check_stock.detect_ram_gb(
+                'Apple MacBook Pro 16" 2024, M4 Max 14-Core 36GB/1TB',
+                "apple-macbook-pro-16-2024-m4-max-14-core-36gb-1tb-stribrny-pouzity-kat-b-p-265775",
+            ),
+            36,
+        )
+        self.assertEqual(
+            check_stock.detect_ram_gb(
+                'Apple MacBook Pro 14" 2024, M4 10-Core 48GB/1TB',
+                "apple-macbook-pro-14-2024-m4-10-core-48gb-1tb-stribrny-b-pouzity-p-303358",
+            ),
+            48,
+        )
+        # Ensure SSD-only values like 512GB are not mistaken for RAM.
+        self.assertIsNone(
+            check_stock.detect_ram_gb('Apple MacBook Pro 14" 2024, 512GB SSD', "macbook-512gb")
+        )
+
+        v24 = make_variant(
+            name='Apple MacBook Pro 14" 2024, M4 Pro 14-Core 24GB/1TB',
+            seo_name="apple-macbook-pro-14-2024-m4-pro-14-core-24gb-1tb-vesmirne-cerny-a-pouzity-p-285882",
+            is_on_stock=True,
+            quantity=1,
+            online_quantity=1,
+            on_stores_count=1,
+        )
+        v32 = make_variant(
+            name='Apple MacBook Air 13" 2025, M4 10-Core 32GB/1TB',
+            seo_name="apple-macbook-air-13-2025-m4-10-core-32gb-1tb-temne-inkoustovy-b-pouzity-p-293128",
+            is_on_stock=True,
+            quantity=1,
+            online_quantity=1,
+            on_stores_count=1,
+        )
+        v48 = make_variant(
+            name='Apple MacBook Pro 14" 2024, M4 10-Core 48GB/1TB',
+            seo_name="apple-macbook-pro-14-2024-m4-10-core-48gb-1tb-stribrny-b-pouzity-p-303358",
+            is_on_stock=True,
+            quantity=1,
+            online_quantity=1,
+            on_stores_count=1,
+        )
+        alerts = check_stock.select_alerts([v24, v32, v48], {}, min_ram_gb=32)
+        self.assertEqual([v["seo_name"] for v, _ in alerts], [v32["seo_name"], v48["seo_name"]])
+        # Unknown RAM fails open so nothing unexpected gets dropped.
+        v_unknown = make_variant(
+            name='Apple MacBook Pro 16" Custom',
+            seo_name="macbook-pro-16-custom",
+            is_on_stock=True,
+            quantity=1,
+            online_quantity=1,
+            on_stores_count=1,
+        )
+        self.assertTrue(check_stock.meets_ram_filter(v_unknown, 32))
+
 
 class TestAlertsAndState(unittest.TestCase):
     def test_16_inch_sorted_before_14_inch(self) -> None:
         v14 = make_variant(
-            seo_name="apple-macbook-pro-14-2024-m4-10-core-16gb-512gb-stribrny-pouzity-kat-b-p-265303",
-            name='Apple MacBook Pro 14" 2024, M4 10-Core 16GB/512GB',
-            price=30990,
+            seo_name="apple-macbook-pro-14-2024-m4-10-core-48gb-1tb-stribrny-b-pouzity-p-303358",
+            name='Apple MacBook Pro 14" 2024, M4 10-Core 48GB/1TB',
+            price=36990,
             is_on_stock=True,
             quantity=1,
             online_quantity=1,

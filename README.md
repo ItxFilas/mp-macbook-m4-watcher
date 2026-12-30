@@ -10,6 +10,8 @@ Skript každých ~15 minut prohledává celou kategorii **MacBook Pro M4** na MP
 - **💻 14"** — všechny 14" MacBook Pro M4 / M4 Pro / M4 Max.
 - **💻 Air 13"** — **Apple MacBook Air 13" 2025, M4 10-Core 32GB/1TB** (všechny 4 barvy × stavy A/B/C = 12 variant: stříbrná, hvězdně bílá, temně inkoustová, nebesky modrá).
 
+**Notifikační filtr:** upozornění chodí **pouze pro konfigurace s ≥ 32 GB RAM** (32 / 36 / 48 / 64 GB), aby tě nerušily běžné 16 GB a 24 GB kusy. Lze změnit přes parametr `--min-ram-gb` (`0` = vypnout filtr).
+
 Detekuje jak **online sklad (e-shop)**, tak kusy dostupné **pouze na prodejně** (včetně výpisu konkrétních poboček). Díky ukládání stavu do GitHub Actions cache neposílá duplicitní zprávy — upozorní jen když:
 
 - se jakákoliv konfigurace **nově objeví skladem** (online nebo na prodejně),
